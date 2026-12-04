@@ -86,12 +86,15 @@ class CreativeDeskDashboardRepository
     }
 
     /**
-     * Active accounts plus inactive accounts that have history in contents.editor_account_id.
+     * Active accounts plus inactive accounts that have history in contents.editor_account_id
+     * or events(field = 'editor_account_id').
      *
      * @return Collection<int, object>
      */
     public function editorOptions(): Collection
     {
+        $historicalEventEditorIds = $this->historicalEventEditorIds();
+
         return DB::table('accounts')
             ->leftJoin('divisions', 'divisions.id', '=', 'accounts.division_id')
             ->select([
@@ -103,13 +106,17 @@ class CreativeDeskDashboardRepository
                 'divisions.code_division as division_code',
                 'divisions.name as division_name',
             ])
-            ->where(function (Builder $query) {
+            ->where(function (Builder $query) use ($historicalEventEditorIds) {
                 $query->where('accounts.is_active', true)
                     ->orWhereExists(function (Builder $sub) {
                         $sub->selectRaw('1')
                             ->from('contents')
                             ->whereColumn('contents.editor_account_id', 'accounts.id');
                     });
+
+                foreach (array_chunk($historicalEventEditorIds, 500) as $chunk) {
+                    $query->orWhereIn('accounts.id', $chunk);
+                }
             })
             ->orderBy('accounts.fullname')
             ->orderBy('accounts.id')
@@ -284,6 +291,148 @@ class CreativeDeskDashboardRepository
     }
 
     /**
+     * Option IDs for completed creative status resolved via semantic across current and updated status masters.
+     *
+     * @return list<string>
+     */
+    public function completedCreativeStatusOptionIds(): array
+    {
+        return DB::table('options')
+            ->where('key', CreativeDeskDashboardFilter::OPTION_KEY_STATUS)
+            ->whereIn('semantic', CreativeDeskDashboardFilter::COMPLETED_CREATIVE_SEMANTICS)
+            ->pluck('id')
+            ->map(fn ($id) => (string) $id)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Verified Editor assignment events in the active period for non-archived contents.
+     * Staff/division filters are applied on the historical event editor in the service, not contents.editor_account_id.
+     *
+     * @return Collection<int, object>
+     */
+    public function editorAssignmentEventsInPeriod(CreativeDeskDashboardFilter $filter): Collection
+    {
+        $query = DB::table('events')
+            ->select(['events.id', 'events.content_id', 'events.to_value', 'events.at'])
+            ->where('events.field', CreativeDeskDashboardFilter::EVENT_FIELD_EDITOR)
+            ->whereNotNull('events.to_value');
+
+        $this->applyDateTimePeriod($query, 'events.at', $filter);
+
+        return $query
+            ->whereExists(function (Builder $sub) use ($filter) {
+                $sub->selectRaw('1')
+                    ->from('contents')
+                    ->whereColumn('contents.id', 'events.content_id')
+                    ->where('contents.archived', false);
+
+                $this->applyContentNonStaffDimensions($sub, $filter);
+            })
+            ->orderBy('events.at')
+            ->orderBy('events.id')
+            ->get();
+    }
+
+    /**
+     * Non-archived contents whose creative_done_at falls within the active period.
+     * Staff/division filters are applied after resolving the historical editor at creative_done_at.
+     *
+     * @return Collection<int, object>
+     */
+    public function completedContentsInPeriod(CreativeDeskDashboardFilter $filter): Collection
+    {
+        $query = DB::table('contents')
+            ->select(['contents.id', 'contents.creative_done_at', 'contents.editor_account_id'])
+            ->where('contents.archived', false)
+            ->whereNotNull('contents.creative_done_at');
+
+        $this->applyDateTimePeriod($query, 'contents.creative_done_at', $filter);
+
+        return $this->applyContentNonStaffDimensions($query, $filter)
+            ->orderBy('contents.id')
+            ->get();
+    }
+
+    /**
+     * Full chronological Editor assignment history across all periods for the given content IDs.
+     *
+     * @param  list<int>  $contentIds
+     * @return Collection<int, object>
+     */
+    public function editorAssignmentEventsForContents(array $contentIds): Collection
+    {
+        $uniqueIds = array_values(array_unique(array_map('intval', $contentIds)));
+
+        if ($uniqueIds === []) {
+            return collect();
+        }
+
+        $rows = collect();
+        foreach (array_chunk($uniqueIds, 500) as $chunk) {
+            $chunkRows = DB::table('events')
+                ->select(['id', 'content_id', 'from_value', 'to_value', 'at'])
+                ->where('field', CreativeDeskDashboardFilter::EVENT_FIELD_EDITOR)
+                ->whereIn('content_id', $chunk)
+                ->orderBy('content_id')
+                ->orderBy('at')
+                ->orderBy('id')
+                ->get();
+
+            $rows = $rows->concat($chunkRows);
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Active contents created up to period end that have editor_account_id set without any assignment event history.
+     */
+    public function countContentsWithoutAssignmentHistory(CreativeDeskDashboardFilter $filter): int
+    {
+        $query = $this->contentsQuery($filter, dateColumn: null)
+            ->whereNotNull('contents.editor_account_id')
+            ->whereNotExists(function (Builder $sub) {
+                $sub->selectRaw('1')
+                    ->from('events')
+                    ->whereColumn('events.content_id', 'contents.id')
+                    ->where('events.field', CreativeDeskDashboardFilter::EVENT_FIELD_EDITOR)
+                    ->whereNotNull('events.to_value');
+            });
+
+        $nextDay = $filter->nextDayDateString();
+        if ($nextDay !== null) {
+            $query->where('contents.created_date', '<', $nextDay);
+        }
+
+        return $query->count();
+    }
+
+    /**
+     * Active contents created up to period end marked with a completed creative_status but missing creative_done_at.
+     */
+    public function countCompletedContentsWithoutTimestamp(CreativeDeskDashboardFilter $filter): int
+    {
+        $completedStatusIds = $this->completedCreativeStatusOptionIds();
+
+        if ($completedStatusIds === []) {
+            return 0;
+        }
+
+        $query = $this->contentsQuery($filter, dateColumn: null)
+            ->whereNull('contents.creative_done_at')
+            ->whereIn('contents.creative_status', $completedStatusIds);
+
+        $nextDay = $filter->nextDayDateString();
+        if ($nextDay !== null) {
+            $query->where('contents.created_date', '<', $nextDay);
+        }
+
+        return $query->count();
+    }
+
+    /**
      * Account rows with optional division metadata ordered by fullname then id (retains inactive accounts).
      *
      * @param  list<int>  $accountIds
@@ -291,13 +440,19 @@ class CreativeDeskDashboardRepository
      */
     public function accountsByIds(array $accountIds): Collection
     {
-        if ($accountIds === []) {
+        $uniqueIds = array_values(array_unique(array_map('intval', $accountIds)));
+
+        if ($uniqueIds === []) {
             return collect();
         }
 
         return DB::table('accounts')
             ->leftJoin('divisions', 'divisions.id', '=', 'accounts.division_id')
-            ->whereIn('accounts.id', $accountIds)
+            ->where(function (Builder $query) use ($uniqueIds) {
+                foreach (array_chunk($uniqueIds, 500) as $chunk) {
+                    $query->orWhereIn('accounts.id', $chunk);
+                }
+            })
             ->select([
                 'accounts.id',
                 'accounts.fullname',
@@ -368,12 +523,17 @@ class CreativeDeskDashboardRepository
         throw new InvalidArgumentException("Kolom tanggal contents tidak didukung: {$dateColumn}");
     }
 
-    private function applyContentDimensions(Builder $query, CreativeDeskDashboardFilter $filter): Builder
+    private function applyContentNonStaffDimensions(Builder $query, CreativeDeskDashboardFilter $filter): Builder
     {
         return $query
             ->when($filter->apps !== [], fn (Builder $q) => $q->whereIn('contents.app', $filter->apps))
             ->when($filter->types !== [], fn (Builder $q) => $q->whereIn('contents.type', $filter->types))
-            ->when($filter->statuses !== [], fn (Builder $q) => $q->whereIn('contents.creative_status', $filter->statuses))
+            ->when($filter->statuses !== [], fn (Builder $q) => $q->whereIn('contents.creative_status', $filter->statuses));
+    }
+
+    private function applyContentDimensions(Builder $query, CreativeDeskDashboardFilter $filter): Builder
+    {
+        return $this->applyContentNonStaffDimensions($query, $filter)
             ->when($filter->editorIds !== [], fn (Builder $q) => $q->whereIn('contents.editor_account_id', $filter->editorIds))
             ->when($filter->divisionIds !== [], function (Builder $q) use ($filter) {
                 $q->whereExists(function (Builder $sub) use ($filter) {
@@ -383,6 +543,36 @@ class CreativeDeskDashboardRepository
                         ->whereIn('accounts.division_id', $filter->divisionIds);
                 });
             });
+    }
+
+    /**
+     * Distinct valid account IDs referenced in editor assignment history events.
+     *
+     * @return list<int>
+     */
+    private function historicalEventEditorIds(): array
+    {
+        $rows = DB::table('events')
+            ->where('field', CreativeDeskDashboardFilter::EVENT_FIELD_EDITOR)
+            ->select(['from_value', 'to_value'])
+            ->distinct()
+            ->get();
+
+        $ids = [];
+        foreach ($rows as $row) {
+            foreach ([$row->from_value, $row->to_value] as $raw) {
+                if (! is_string($raw) && ! is_int($raw)) {
+                    continue;
+                }
+
+                $trimmed = trim((string) $raw);
+                if (preg_match('/^[1-9]\d*$/', $trimmed) === 1) {
+                    $ids[(int) $trimmed] = true;
+                }
+            }
+        }
+
+        return array_keys($ids);
     }
 
     /**

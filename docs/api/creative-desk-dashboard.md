@@ -14,6 +14,7 @@ Kontrak ini menjadi dasar bersama bagi endpoint fitur Dashboard berikutnya (`SAV
 | `GET /api/creative-desk/dashboard/kpi` | `api.creative-desk.dashboard.kpi` | Mengagregasi target dan realisasi kalender (`calendar_plans`) serta KPI individu per staff (`kpis`) secara terpisah |
 | `GET /api/creative-desk/dashboard/deadlines` | `api.creative-desk.dashboard.deadlines` | Mengklasifikasikan dan menghitung konten aktif pada kategori `Upcoming`, `Due Today`, dan `Overdue` |
 | `GET /api/creative-desk/dashboard/production-queue` | `api.creative-desk.dashboard.production-queue` | Mengelompokkan dan menghitung antrean produksi aktif ke lima tahap (`Skrip`, `Editing`, `QC`, `Revisi`, `Upload`) |
+| `GET /api/creative-desk/dashboard/editor-contributions` | `api.creative-desk.dashboard.editor-contributions` | Mengagregasi kontribusi editing per Editor dan divisi secara terpisah (`Jumlah Penugasan` dan `Jumlah Editing Selesai`) beserta paginasi dan pelaporan keterbatasan data historis |
 
 ## Identifier Utama
 
@@ -23,7 +24,7 @@ Kontrak ini menjadi dasar bersama bagi endpoint fitur Dashboard berikutnya (`SAV
 | Tipe Konten | Domain `contents.type` | `Video`, `Carousel`, `Singlepost` | Peka huruf besar/kecil. |
 | Status Produksi | `options` (`key = 'creative'`) | `options.id` (contoh: `creative:1`) | Memetakan `contents.creative_status`. Label UI: `Status Produksi`. |
 | Divisi | `divisions` | `divisions.id` (integer) | Bisa kosong (`[]`) jika master divisi belum diisi. |
-| Editor | `accounts` | `accounts.id` (integer) | Langsung merujuk ke `accounts.id`. Akun nonaktif berhistori `contents.editor_account_id` tetap disertakan. |
+| Editor | `accounts` | `accounts.id` (integer) | Langsung merujuk ke `accounts.id`. Akun nonaktif berhistori `contents.editor_account_id` maupun `events(field = 'editor_account_id')` tetap disertakan. |
 
 ## `GET /api/creative-desk/dashboard/filters`
 
@@ -35,7 +36,7 @@ Mengembalikan seluruh opsi master untuk filter global Dashboard beserta periode 
 - `types`: daftar tetap `["Video", "Carousel", "Singlepost"]`.
 - `statuses`: diambil dari `options` dengan `key = 'creative'` dan `archived = false`, diurutkan berdasarkan `sort`, lalu `id`. Field `status_label` berisi `"Status Produksi"` sebagai label UI untuk `contents.creative_status`. Kolom workflow lain (`script`, `talent`, `qc`, `priority`) tidak masuk kontrak filter ini.
 - `divisions`: diambil dari `divisions` urut `id`. Jika tabel kosong, respons tetap **200 OK** dengan `"divisions": []`.
-- `editors`: diambil dari `accounts` (`accounts.is_active = true` atau akun nonaktif yang pernah tercatat di `contents.editor_account_id`), diurutkan berdasarkan `fullname`, lalu `id`. Tidak memfilter berdasarkan role. Field `division_id` dan `division` bernilai `null` jika akun tidak terikat divisi.
+- `editors`: diambil dari `accounts` (`accounts.is_active = true` atau akun nonaktif yang pernah tercatat di `contents.editor_account_id` maupun `events` dengan `field = 'editor_account_id'`), diurutkan berdasarkan `fullname`, lalu `id`. Tidak memfilter berdasarkan role. Field `division_id` dan `division` bernilai `null` jika akun tidak terikat divisi.
 - `defaults`: periode default bulan berjalan (tanggal 1 pukul `00:00:00` hingga hari terakhir bulan berjalan pukul `23:59:59`, `Asia/Jakarta`).
 - Opsi arsip (`options.archived = true`): tidak ditampilkan pada daftar master default `apps` dan `statuses`, tetapi ID opsi valid dengan `key` yang sesuai tetap diterima saat validasi parameter filter agar data historis tetap bisa disaring.
 
@@ -716,6 +717,298 @@ Accept: application/json
 - `401 Unauthenticated`: request tanpa sesi login (mengikuti bagian Respons Error di bawah).
 - `422 Unprocessable Entity`: parameter periode atau filter invalid (mengikuti seluruh aturan validasi `CreativeDeskDashboardFilterRequest` pada bagian Respons Error).
 
+## `GET /api/creative-desk/dashboard/editor-contributions`
+
+Mengagregasi kontribusi editing per Editor dan divisi berdasarkan identitas akun SiMarsel (`accounts.id`) melalui dua metrik terpisah: **Jumlah Penugasan** (`assigned_count`) dan **Jumlah Editing Selesai** (`completed_count`). Endpoint ini bersifat read-only, mendukung paginasi di backend, mempertahankan atribusi historis saat terjadi reassignment, serta melaporkan keterbatasan data historis secara eksplisit tanpa merekonstruksi histori berdasarkan asumsi (`SAV-8` / `SAV-29`).
+
+### Parameter Query Tambahan (Paginasi)
+
+Selain seluruh parameter kontrak filter bersama (`CreativeDeskDashboardFilterRequest`), endpoint ini (`CreativeDeskDashboardEditorContributionRequest`) menerima parameter paginasi opsional:
+
+| Parameter | Format | Default | Batas | Keterangan |
+|---|---|---|---|---|
+| `page` | integer | `1` | `>= 1` | Nomor halaman daftar `items`. Halaman melebihi `last_page` mengembalikan `items: []` dengan `from: null`, `to: null`, sementara `summary`, `divisions`, dan `pagination.total` tetap penuh. |
+| `per_page` | integer | `10` | `1` sampai `100` | Jumlah Editor per halaman pada `items`. |
+
+### Definisi Dua Metrik dan Aturan Atribusi Historis
+
+| Metrik | Field | Sumber & Tanggal Acuan | Aturan Unik & Atribusi |
+|---|---|---|---|
+| Jumlah Penugasan | `assigned_count` | `events` (`field = 'editor_account_id'`, `to_value IS NOT NULL`), periode pada `events.at` (WIB) | Menghitung konten unik (`COUNT(DISTINCT content_id)`) yang ditugaskan kepada Editor pada periode terpilih. Atribusi memakai `events.to_value` (bukan `contents.editor_account_id` saat ini). |
+| Jumlah Editing Selesai | `completed_count` | `contents` (`archived = false`, `creative_done_at IS NOT NULL`), periode pada `contents.creative_done_at` (WIB) | Menghitung konten unik yang menyelesaikan editing pada periode terpilih. Atribusi memakai Editor historis pada saat `creative_done_at` berdasarkan seluruh histori `events(field = 'editor_account_id')` lintas periode. |
+
+Aturan detail:
+
+- **Pemisahan metrik:** `assigned_count` dan `completed_count` selalu dihitung dan dikembalikan secara terpisah (per Editor, per divisi, maupun pada `summary`) dan tidak pernah digabung menjadi satu angka.
+- **Assignment berulang pada konten yang sama:** jika satu konten ditugaskan berulang kali kepada Editor yang sama di dalam periode yang sama (misalnya `Editor A -> Editor B -> Editor A`), konten tersebut hanya dihitung **1 kali** pada `assigned_count` Editor A dan **1 kali** pada `assigned_count` Editor B (`unique_content_per_editor_in_period`) untuk mencegah penghitungan ganda yang tidak disengaja. Pada `summary`, `assigned_total` adalah jumlah `assigned_count` seluruh Editor yang cocok filter, sedangkan `unique_assigned_contents_count` adalah jumlah konten unik lintas Editor pada periode tersebut.
+- **Perubahan/pemindahan Editor (reassignment):**
+  - Penugasan pada periode sebelumnya tetap melekat pada Editor yang menerima assignment saat itu (`events.to_value`), tidak berpindah ke Editor terbaru.
+  - Untuk `completed_count`, sistem membaca seluruh histori `events(field = 'editor_account_id')` milik konten tersebut (urut kronologis `at ASC, id ASC`):
+    1. Jika terdapat event dengan `events.at <= contents.creative_done_at`, Editor teratribusi diambil dari `to_value` event terakhir tersebut (jika `to_value = null`, berarti Editor telah dilepas sebelum selesai sehingga tidak diatribusikan ke siapa pun).
+    2. Jika tidak ada event `<= creative_done_at` namun ada event sesudahnya (`events.at > contents.creative_done_at`), Editor teratribusi diambil dari `from_value` event paling awal sesudah penyelesaian (jika `from_value = null`, berarti belum ada Editor saat selesai sehingga tidak diatribusikan).
+    3. Jika tidak ada histori `events(field = 'editor_account_id')` sama sekali, konten tidak diatribusikan berdasarkan asumsi `contents.editor_account_id` saat ini dan dicatat pada `data_limitations.completed_without_editor_history_count`.
+- **Konten tanpa histori assignment atau tanpa timestamp selesai (`data_limitations`):**
+  - Konten aktif dengan `contents.editor_account_id IS NOT NULL` (`created_date <= date_to`) tanpa satu pun event `events(field = 'editor_account_id', to_value IS NOT NULL)` **tidak** dimasukkan ke `assigned_count` dan dilaporkan pada `data_limitations.contents_without_assignment_history_count`.
+  - Konten aktif berstatus selesai editing (`options(key = 'creative')` dengan `semantic` `Done`, `Upload`, atau `Tayang`) namun `contents.creative_done_at IS NULL` (`created_date <= date_to`) **tidak** dimasukkan ke `completed_count` dan dilaporkan pada `data_limitations.completed_without_timestamp_count`.
+  - Event `events(field = 'editor_account_id')` pada periode aktif dengan `to_value` non-null yang bukan ID positif valid atau tidak ditemukan di `accounts` diabaikan dan dilaporkan pada `data_limitations.invalid_assignment_event_count` (saat filter `editor_ids[]` dan `division_ids[]` kosong).
+  - Konten yang menerima penugasan Editor pada proses pembuatan atau mutasi wajib mencatat baris `events(field = 'editor_account_id', from_value, to_value, at)` (sesuai perilaku `PATCH /api/creative-desk/contents/{content}/editor` pada `SAV-39`).
+- **Identitas akun, akun nonaktif, dan divisi:**
+  - Akun nonaktif (`accounts.is_active = false`) yang memiliki histori penugasan atau penyelesaian tetap ditampilkan (`is_active: false`, `account_status: "inactive"`).
+  - Akun tanpa divisi (`accounts.division_id = null`) ditampilkan secara eksplisit dengan `division: null`, `division_label: "Tanpa divisi"`, `division_status: "unassigned"`, `is_eligible_division: false`, dan tidak pernah dipaksakan ke divisi Marketing atau Creative.
+  - Akun dari divisi di luar Marketing/Creative yang memiliki histori tetap ditampilkan dengan data divisi aslinya (`is_eligible_division: false`).
+  - Kelayakan divisi Editor (`is_eligible_division: true`) mengikuti definisi `SAV-12`: `MKT`/`Marketing` atau `CRT`/`Creative` (case-insensitive).
+- **Cakupan filter:**
+  - `apps[]`, `types[]`, dan `statuses[]` diterapkan pada `contents` (selalu mengecualikan `contents.archived = true`).
+  - `editor_ids[]` dan `division_ids[]` diterapkan pada **Editor historis** yang teratribusi pada masing-masing metrik (bukan `contents.editor_account_id` saat ini) agar hasil filter pada periode lampau tidak hilang setelah reassignment. Saat `division_ids[]` dikirim, akun dengan `division_id = null` tidak cocok filter divisi mana pun.
+- **Pembedaan data kosong vs nilai `0`:**
+  - Jika tidak ada Editor yang memiliki kontribusi (`assigned_count > 0` atau `completed_count > 0`) pada filter aktif, response mengembalikan `is_empty: true`, `items: []`, `divisions: []`, dan `pagination.total: 0`.
+  - Jika seorang Editor hanya memiliki kontribusi pada salah satu metrik (misalnya ditugaskan bulan lalu dan selesai bulan ini, atau baru ditugaskan bulan ini dan belum selesai), `is_empty: false` dan metrik lainnya bernilai eksplisit `0`.
+- **Urutan, paginasi, dan konteks drilldown (`SAV-9`):**
+  - `items` diurutkan deterministik berdasarkan `accounts.fullname ASC`, lalu `accounts.id ASC`.
+  - `summary` dan `divisions` selalu dihitung dari **seluruh** Editor yang cocok filter (sebelum pemotongan `page`/`per_page`). Daftar `divisions` diurutkan menurut nama divisi (`A-Z`), dengan kelompok `Tanpa divisi` (`division_id: null`) di posisi terakhir jika ada.
+  - Setiap item menyertakan objek `drilldown` berisi `editor_id` serta konteks terpisah untuk `assigned` (`editor_metric: "assigned"`, `date_basis: "events.at"`) dan `completed` (`editor_metric: "completed"`, `date_basis: "contents.creative_done_at"`) agar `SAV-9`/`SAV-32`/`SAV-33` dapat menavigasi ke Worksheet tanpa mencampur definisi kedua metrik.
+
+### Contoh Request
+
+```http
+GET /api/creative-desk/dashboard/editor-contributions?month=2026-12&page=1&per_page=10 HTTP/1.1
+Accept: application/json
+```
+
+### Contoh Response 200 OK (Normal)
+
+```json
+{
+    "data": {
+        "filter": {
+            "mode": "month",
+            "timezone": "Asia/Jakarta",
+            "month": "2026-12",
+            "date_from": "2026-12-01",
+            "date_to": "2026-12-31",
+            "start_at": "2026-12-01T00:00:00+07:00",
+            "end_at": "2026-12-31T23:59:59+07:00",
+            "apps": [],
+            "types": [],
+            "statuses": [],
+            "division_ids": [],
+            "editor_ids": []
+        },
+        "is_empty": false,
+        "metric_definitions": {
+            "assigned": {
+                "label": "Jumlah Penugasan",
+                "source": "events",
+                "field": "editor_account_id",
+                "date_basis": "events.at",
+                "uniqueness": "unique_content_per_editor_in_period",
+                "attribution": "historical_event_to_value"
+            },
+            "completed": {
+                "label": "Jumlah Editing Selesai",
+                "source": "contents",
+                "field": "creative_done_at",
+                "date_basis": "contents.creative_done_at",
+                "uniqueness": "unique_content",
+                "attribution": "historical_editor_at_completion"
+            }
+        },
+        "summary": {
+            "total_editors": 2,
+            "assigned_total": 3,
+            "unique_assigned_contents_count": 2,
+            "completed_total": 1
+        },
+        "divisions": [
+            {
+                "division_id": 1,
+                "code_division": "CRT",
+                "name": "Creative",
+                "label": "Creative",
+                "is_eligible_division": true,
+                "editor_count": 1,
+                "assigned_count": 1,
+                "completed_count": 1
+            },
+            {
+                "division_id": 2,
+                "code_division": "MKT",
+                "name": "Marketing",
+                "label": "Marketing",
+                "is_eligible_division": true,
+                "editor_count": 1,
+                "assigned_count": 2,
+                "completed_count": 0
+            }
+        ],
+        "items": [
+            {
+                "account_id": 3,
+                "fullname": "Ayu Marketing",
+                "username": "ayu.mkt",
+                "is_active": true,
+                "account_status": "active",
+                "division_id": 2,
+                "division": {
+                    "id": 2,
+                    "code_division": "MKT",
+                    "name": "Marketing"
+                },
+                "division_label": "Marketing",
+                "division_status": "assigned",
+                "is_eligible_division": true,
+                "assigned_count": 2,
+                "completed_count": 0,
+                "drilldown": {
+                    "editor_id": 3,
+                    "assigned": {
+                        "editor_ids": [3],
+                        "editor_metric": "assigned",
+                        "date_basis": "events.at",
+                        "date_from": "2026-12-01",
+                        "date_to": "2026-12-31"
+                    },
+                    "completed": {
+                        "editor_ids": [3],
+                        "editor_metric": "completed",
+                        "date_basis": "contents.creative_done_at",
+                        "date_from": "2026-12-01",
+                        "date_to": "2026-12-31"
+                    }
+                }
+            },
+            {
+                "account_id": 2,
+                "fullname": "Dimas Creative",
+                "username": "dimas.crt",
+                "is_active": true,
+                "account_status": "active",
+                "division_id": 1,
+                "division": {
+                    "id": 1,
+                    "code_division": "CRT",
+                    "name": "Creative"
+                },
+                "division_label": "Creative",
+                "division_status": "assigned",
+                "is_eligible_division": true,
+                "assigned_count": 1,
+                "completed_count": 1,
+                "drilldown": {
+                    "editor_id": 2,
+                    "assigned": {
+                        "editor_ids": [2],
+                        "editor_metric": "assigned",
+                        "date_basis": "events.at",
+                        "date_from": "2026-12-01",
+                        "date_to": "2026-12-31"
+                    },
+                    "completed": {
+                        "editor_ids": [2],
+                        "editor_metric": "completed",
+                        "date_basis": "contents.creative_done_at",
+                        "date_from": "2026-12-01",
+                        "date_to": "2026-12-31"
+                    }
+                }
+            }
+        ],
+        "pagination": {
+            "current_page": 1,
+            "per_page": 10,
+            "total": 2,
+            "last_page": 1,
+            "from": 1,
+            "to": 2
+        },
+        "data_limitations": {
+            "has_limitations": false,
+            "contents_without_assignment_history_count": 0,
+            "completed_without_editor_history_count": 0,
+            "completed_without_timestamp_count": 0,
+            "invalid_assignment_event_count": 0,
+            "notes": []
+        }
+    }
+}
+```
+
+### Contoh Response 200 OK (Data Kosong dengan Keterbatasan Data Historis)
+
+Saat tidak ada kontribusi terverifikasi untuk filter yang dipilih namun ditemukan konten dengan data historis tidak lengkap, endpoint tetap mengembalikan **200 OK** dengan `is_empty: true`, `items: []`, dan rincian pada `data_limitations`:
+
+```json
+{
+    "data": {
+        "filter": {
+            "mode": "month",
+            "timezone": "Asia/Jakarta",
+            "month": "2026-12",
+            "date_from": "2026-12-01",
+            "date_to": "2026-12-31",
+            "start_at": "2026-12-01T00:00:00+07:00",
+            "end_at": "2026-12-31T23:59:59+07:00",
+            "apps": [],
+            "types": [],
+            "statuses": [],
+            "division_ids": [],
+            "editor_ids": [2]
+        },
+        "is_empty": true,
+        "metric_definitions": {
+            "assigned": {
+                "label": "Jumlah Penugasan",
+                "source": "events",
+                "field": "editor_account_id",
+                "date_basis": "events.at",
+                "uniqueness": "unique_content_per_editor_in_period",
+                "attribution": "historical_event_to_value"
+            },
+            "completed": {
+                "label": "Jumlah Editing Selesai",
+                "source": "contents",
+                "field": "creative_done_at",
+                "date_basis": "contents.creative_done_at",
+                "uniqueness": "unique_content",
+                "attribution": "historical_editor_at_completion"
+            }
+        },
+        "summary": {
+            "total_editors": 0,
+            "assigned_total": 0,
+            "unique_assigned_contents_count": 0,
+            "completed_total": 0
+        },
+        "divisions": [],
+        "items": [],
+        "pagination": {
+            "current_page": 1,
+            "per_page": 10,
+            "total": 0,
+            "last_page": 1,
+            "from": null,
+            "to": null
+        },
+        "data_limitations": {
+            "has_limitations": true,
+            "contents_without_assignment_history_count": 1,
+            "completed_without_editor_history_count": 1,
+            "completed_without_timestamp_count": 0,
+            "invalid_assignment_event_count": 0,
+            "notes": [
+                "1 konten memiliki Editor aktif tanpa histori assignment di tabel events sehingga tidak dihitung pada Jumlah Penugasan.",
+                "1 konten selesai editing pada periode ini tidak memiliki histori Editor yang valid saat penyelesaian sehingga tidak diatribusikan ke Jumlah Editing Selesai."
+            ]
+        }
+    }
+}
+```
+
+### Error
+
+- `401 Unauthenticated`: request tanpa sesi login (mengikuti bagian Respons Error di bawah).
+- `422 Unprocessable Entity`: parameter periode/filter invalid (mengikuti seluruh aturan `CreativeDeskDashboardFilterRequest`), `page < 1` / bukan integer (`Halaman minimal 1.`), atau `per_page` di luar `1..100` / bukan integer (`Jumlah per halaman harus antara 1 sampai 100.`).
+
 ## Kontrak Filter Bersama
 
 Seluruh endpoint fitur Dashboard CreativeDesk (`SAV-20`, `SAV-23`, `SAV-26`, `SAV-29`) menerima query parameter filter yang sama melalui `App\Http\Requests\CreativeDesk\CreativeDeskDashboardFilterRequest`. Kirim parameter yang identik ke setiap endpoint Dashboard agar seluruh area menampilkan cakupan data yang selaras.
@@ -733,7 +1026,7 @@ Seluruh endpoint fitur Dashboard CreativeDesk (`SAV-20`, `SAV-23`, `SAV-26`, `SA
 | `division_ids[]` | array integer (`divisions.id`) | Tidak | Multi-value ID divisi. Kosongkan untuk semua divisi. |
 | `editor_ids[]` | array integer (`accounts.id`) | Tidak | Multi-value ID Editor. Kosongkan untuk semua Editor. |
 
-Catatan pagination: kontrak filter bersama tidak memaksakan `page` atau `per_page`. Endpoint fitur yang membutuhkan daftar berhalaman (mengikuti pola `TransactionListRequest` yang memperluas `PerformanceFilterRequest`) dapat memperluas `CreativeDeskDashboardFilterRequest` dan menambahkan aturan `page` dan `per_page` sesuai kebutuhannya.
+Catatan pagination: kontrak filter bersama tidak memaksakan `page` atau `per_page`. Endpoint fitur yang membutuhkan daftar berhalaman (mengikuti pola `TransactionListRequest` yang memperluas `PerformanceFilterRequest`) dapat memperluas `CreativeDeskDashboardFilterRequest` dan menambahkan aturan `page` dan `per_page` sesuai kebutuhannya; `GET /api/creative-desk/dashboard/editor-contributions` (`SAV-29`) menerapkan pola ini melalui `CreativeDeskDashboardEditorContributionRequest`.
 
 ### Aturan Periode dan Timezone (`Asia/Jakarta`)
 
@@ -766,6 +1059,7 @@ Aturan integritas query bersama:
 - **Anti-duplikasi filter relasional:** filter `division_ids[]` dan filter dimensi `events` memakai `whereExists` (semi-join), bukan `JOIN`, sehingga jumlah baris sumber utama tidak pernah berlipat.
 - **Retensi akun nonaktif:** seluruh base query tidak menyaring `accounts.is_active = true`, sehingga data historis milik akun nonaktif tetap terbaca.
 - **Akun `division_id = NULL`:** ketika `division_ids[]` dikirim, akun dengan `division_id = NULL` tidak cocok dengan filter divisi mana pun. Saat `division_ids[]` kosong, seluruh akun termasuk yang ber-`division_id = NULL` dan konten dengan `editor_account_id = NULL` tetap masuk. Tidak ada opsi sintetis "tanpa divisi" di kontrak filter ini (pengelompokan tampilan menjadi tanggung jawab `SAV-29`).
+- **Filter Editor historis pada `editor-contributions` (`SAV-29`):** khusus endpoint `GET /api/creative-desk/dashboard/editor-contributions`, filter `editor_ids[]` dan `division_ids[]` diterapkan pada **Editor historis yang teratribusi** pada masing-masing metrik (bukan `contents.editor_account_id` saat ini). Metadata `division` pada response mengikuti `accounts.division_id` saat ini karena `events` hanya menyimpan ID akun tanpa snapshot divisi (selaras dengan [create-konten-workflow.md](create-konten-workflow.md)).
 
 ### Blok `filter` dan Standar Response
 

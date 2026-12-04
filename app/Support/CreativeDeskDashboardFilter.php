@@ -27,6 +27,15 @@ final class CreativeDeskDashboardFilter
 
     public const OPTION_KEY_QC = 'qc';
 
+    public const EVENT_FIELD_EDITOR = 'editor_account_id';
+
+    /**
+     * Semantics representing completed editing across both current and updated status masters.
+     *
+     * @var list<string>
+     */
+    public const COMPLETED_CREATIVE_SEMANTICS = ['Done', 'Upload', 'Tayang'];
+
     public const KPI_TYPE_MARKETING = 'marketing';
 
     public const KPI_TYPE_CREATIVE = 'creative';
@@ -241,6 +250,12 @@ final class CreativeDeskDashboardFilter
     {
         return strtoupper((string) $codeDivision) === 'CRT'
             || strcasecmp((string) $name, 'Creative') === 0;
+    }
+
+    public static function isEligibleEditorDivision(?string $codeDivision, ?string $name): bool
+    {
+        return self::isMarketingDivision($codeDivision, $name)
+            || self::isCreativeDivision($codeDivision, $name);
     }
 
     /**

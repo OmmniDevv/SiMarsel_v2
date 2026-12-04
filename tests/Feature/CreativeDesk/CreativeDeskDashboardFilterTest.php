@@ -143,6 +143,15 @@ class CreativeDeskDashboardFilterTest extends TestCase
             'is_active' => false,
         ]);
 
+        $inactiveWithEventOnlyHistory = Account::create([
+            'role_id' => $employeeRoleId,
+            'division_id' => null,
+            'fullname' => 'Sari Eks Event Editor',
+            'username' => 'sari.eks',
+            'password' => 'Secret123!',
+            'is_active' => false,
+        ]);
+
         $inactiveWithoutHistory = Account::create([
             'role_id' => $employeeRoleId,
             'division_id' => null,
@@ -152,9 +161,19 @@ class CreativeDeskDashboardFilterTest extends TestCase
             'is_active' => false,
         ]);
 
-        $this->insertContent([
+        $contentId = $this->insertContent([
             'title' => 'Konten historis',
             'editor_account_id' => $inactiveWithHistory->id,
+        ]);
+
+        DB::table('events')->insert([
+            'content_id' => $contentId,
+            'user_id' => $this->admin->id,
+            'field' => CreativeDeskDashboardFilter::EVENT_FIELD_EDITOR,
+            'from_value' => (string) $inactiveWithEventOnlyHistory->id,
+            'to_value' => (string) $inactiveWithHistory->id,
+            'reason' => null,
+            'at' => '2026-11-10 09:00:00',
         ]);
 
         $data = $this->actingAs($this->admin)
@@ -181,6 +200,7 @@ class CreativeDeskDashboardFilterTest extends TestCase
         $this->assertTrue($editorsById->has($this->admin->id));
         $this->assertTrue($editorsById->has($this->employee->id));
         $this->assertTrue($editorsById->has($inactiveWithHistory->id));
+        $this->assertTrue($editorsById->has($inactiveWithEventOnlyHistory->id));
         $this->assertFalse($editorsById->has($inactiveWithoutHistory->id));
 
         $this->assertFalse($editorsById[$inactiveWithHistory->id]['is_active']);
